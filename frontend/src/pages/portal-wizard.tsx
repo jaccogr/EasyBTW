@@ -4,6 +4,7 @@ import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { usePortal, useCreatePortal, useUpdatePortal } from '@/hooks/use-portals'
+import { useEmailAccounts } from '@/hooks/use-email-config'
 import { PORTAL_TEMPLATES } from '@/components/portals/portal-templates'
 import { PageHeader } from '@/components/shared/page-header'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/card'
@@ -28,7 +29,7 @@ const step1Schema = z.object({
 
 const step2Schema = z.object({
   username: z.string().min(1, 'Gebruikersnaam is verplicht'),
-  password: z.string().min(1, 'Wachtwoord is verplicht'),
+  password: z.string().default(''),
 })
 
 type Step1Form = z.infer<typeof step1Schema>
@@ -61,6 +62,7 @@ export default function PortalWizardPage() {
   const isEdit = !!id
 
   const { data: existingPortal } = usePortal(id)
+  const { data: emailAccounts } = useEmailAccounts()
   const createPortal = useCreatePortal()
   const updatePortal = useUpdatePortal()
 
@@ -94,6 +96,12 @@ export default function PortalWizardPage() {
       step1Form.setValue('name', template.name)
       step1Form.setValue('login_url', template.login_url)
       setInstructions(template.instructions)
+
+      // Auto-fill email from first active email account
+      const activeAccount = emailAccounts?.find((a) => a.is_active)
+      if (activeAccount?.username) {
+        step2Form.setValue('username', activeAccount.username)
+      }
     }
   }
 
@@ -293,7 +301,7 @@ export default function PortalWizardPage() {
                     {step2Form.formState.errors.username && <p className="text-sm text-destructive">{step2Form.formState.errors.username.message}</p>}
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="portal-password">Wachtwoord</Label>
+                    <Label htmlFor="portal-password">Wachtwoord <span className="text-muted-foreground font-normal">(optioneel, niet nodig voor magic-link portals)</span></Label>
                     <PasswordInput id="portal-password" {...step2Form.register('password')} aria-invalid={!!step2Form.formState.errors.password} />
                     {step2Form.formState.errors.password && <p className="text-sm text-destructive">{step2Form.formState.errors.password.message}</p>}
                   </div>
