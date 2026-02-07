@@ -20,14 +20,16 @@ logger = logging.getLogger(__name__)
 PORTAL_TEMPLATES = {
     "anthropic": {
         "name": "Anthropic",
-        "login_url": "https://console.anthropic.com/login",
+        "login_url": "https://platform.claude.com/login",
         "instructions": [
+            {"action": "navigate", "value": "https://platform.claude.com/login", "description": "Ga naar loginpagina"},
+            {"action": "wait_for", "selector": "input[name='email']", "timeout_ms": 15000, "description": "Wacht tot loginpagina geladen is"},
             {"action": "fill", "selector": "input[name='email']", "value": "{{email}}", "description": "Vul e-mailadres in"},
-            {"action": "click", "selector": "button[type='submit']", "description": "Klik op 'Continue with email'"},
-            {"action": "wait_for_email", "value": "no-reply@mail.anthropic.com", "selector": "Sign in to Anthropic", "timeout_ms": 120000, "description": "Wacht op magic link email"},
-            {"action": "follow_email_link", "value": "console\\.anthropic\\.com", "description": "Volg magic link om in te loggen"},
+            {"action": "click_text", "value": "Continue with email", "description": "Klik op 'Continue with email'"},
+            {"action": "wait_for_email", "value": "no-reply@mail.anthropic.com", "timeout_ms": 120000, "description": "Wacht op magic link email"},
+            {"action": "follow_email_link", "value": "anthropic\\.com|claude\\.com", "description": "Volg magic link om in te loggen"},
             {"action": "wait", "value": "5", "description": "Wacht op inloggen"},
-            {"action": "navigate", "value": "https://console.anthropic.com/settings/billing", "description": "Ga naar facturering"},
+            {"action": "navigate", "value": "https://platform.claude.com/settings/billing", "description": "Ga naar facturering"},
             {"action": "wait", "value": "3", "description": "Wacht op laden"},
             {"action": "download_all_pdfs", "selector": "a[href*='invoice']", "description": "Download alle facturen"},
         ],
