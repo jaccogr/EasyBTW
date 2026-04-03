@@ -1,4 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useState, useCallback, useRef } from 'react'
 import api from '@/lib/api'
 import type { Portal, PortalTemplate } from '@/types'
 
@@ -112,4 +113,81 @@ export function useTestPortal() {
       return data
     },
   })
+}
+
+export interface ScrapeLog {
+  id: number
+  portal_id: number
+  started_at: string
+  completed_at: string | null
+  status: string
+  steps_completed: number
+  total_steps: number | null
+  invoices_found: number
+  error_message: string | null
+}
+
+/**
+ * Poll scrape status for one or more portals until all are done.
+ * Returns a promise that resolves with final statuses.
+ */
+export function usePollScrapeStatus() {
+  const queryClient = useQueryClient()
+  const [isPolling, setIsPolling] = useState(false)
+  const abortRef = useRef(false)
+
+  const pollUntilDone = useCallback(async (
+    portalIds: string[],
+    onProgress?: (results: Map<string, ScrapeLog>) => void,
+  ): Promise<Map<string, ScrapeLog>> => {
+    if (portalIds.length === 0) return new Map()
+
+    setIsPolling(true)
+    abortRef.current = false
+    const results = new Map<string, ScrapeLog>()
+    const maxPolls = 100 // 5 minutes at 3s intervals
+
+    for (let i = 0; i < maxPolls; i++) {
+      if (abortRef.current) break
+
+      await new Promise(r => setTimeout(r, 3000))
+      if (abortRef.current) break
+
+      const pending = portalIds.filter(id => {
+        const existing = results.get(id)
+        return !existing || existing.status === 'running'
+      })
+
+      const statuses = await Promise.all(
+        pending.map(id =>
+          api.get<ScrapeLog>(`/portals/${id}/scrape/latest`)
+            .then(r => ({ id, log: r.data }))
+            .catch(() => ({ id, log: null }))
+        )
+      )
+
+      for (const { id, log } of statuses) {
+        if (log) results.set(id, log)
+      }
+
+      onProgress?.(results)
+
+      const allDone = portalIds.every(id => {
+        const log = results.get(id)
+        return log && log.status !== 'running'
+      })
+
+      if (allDone) break
+    }
+
+    setIsPolling(false)
+    queryClient.invalidateQueries({ queryKey: ['portals'] })
+    return results
+  }, [queryClient])
+
+  const abort = useCallback(() => {
+    abortRef.current = true
+  }, [])
+
+  return { pollUntilDone, isPolling, abort }
 }

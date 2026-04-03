@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { usePortals, useDeletePortal, useScanPortal } from '@/hooks/use-portals'
+import { usePortals, useDeletePortal, useScanPortal, usePollScrapeStatus } from '@/hooks/use-portals'
 import { PageHeader } from '@/components/shared/page-header'
 import { EmptyState } from '@/components/shared/empty-state'
 import { ConfirmDialog } from '@/components/shared/confirm-dialog'
@@ -21,6 +21,7 @@ export default function PortalManagementPage() {
   const { data: portals, isLoading } = usePortals()
   const deletePortal = useDeletePortal()
   const scanPortal = useScanPortal()
+  const { pollUntilDone } = usePollScrapeStatus()
 
   const [search, setSearch] = useState('')
   const [deleteId, setDeleteId] = useState<string | null>(null)
@@ -43,15 +44,27 @@ export default function PortalManagementPage() {
 
   const onScan = async (id: string) => {
     setScanningId(id)
-    addToast({ title: 'Scan wordt uitgevoerd...', description: 'Dit kan even duren, afhankelijk van het portal.', variant: 'info' })
+    addToast({ title: 'Scan gestart...', description: 'De scan draait op de achtergrond. Je kunt de app blijven gebruiken.', variant: 'info' })
     try {
       await scanPortal.mutateAsync(id)
-      addToast({ title: 'Scan voltooid', variant: 'success' })
+      // Poll for completion
+      const results = await pollUntilDone([id])
+      const log = results.get(id)
+      if (log?.status === 'success') {
+        const found = log.invoices_found || 0
+        addToast({ title: 'Scan voltooid', description: found > 0 ? `${found} factuur${found > 1 ? 'uren' : ''} gevonden.` : 'Geen nieuwe facturen gevonden.', variant: 'success' })
+      } else {
+        addToast({ title: 'Scan mislukt', description: log?.error_message || 'Controleer de portal configuratie.', variant: 'error' })
+      }
     } catch (err: any) {
-      const detail = err?.response?.data?.user_message
-        || err?.response?.data?.detail
-        || 'Controleer de portal configuratie.'
-      addToast({ title: 'Scan mislukt', description: detail, variant: 'error' })
+      const errorData = err?.response?.data
+      const detailObj = errorData?.detail
+      const detail =
+        (typeof detailObj === 'object' && detailObj?.user_message) ||
+        errorData?.user_message ||
+        (typeof detailObj === 'string' ? detailObj : null) ||
+        'Controleer de portal configuratie.'
+      addToast({ title: 'Scan mislukt', description: String(detail), variant: 'error' })
     } finally {
       setScanningId(null)
     }
@@ -119,7 +132,7 @@ export default function PortalManagementPage() {
                         rel="noopener noreferrer"
                         className="text-xs text-muted-foreground hover:underline flex items-center gap-1"
                       >
-                        {new URL(portal.login_url).hostname}
+                        {(() => { try { return new URL(portal.login_url).hostname } catch { return portal.login_url } })()}
                         <ExternalLink className="h-3 w-3" />
                       </a>
                     </div>
@@ -131,7 +144,12 @@ export default function PortalManagementPage() {
 
                 {/* Status */}
                 <div className="flex-1">
-                  {portal.last_scrape_at ? (
+                  {scanningId === portal.id ? (
+                    <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Bezig met scannen...
+                    </div>
+                  ) : portal.last_scrape_at ? (
                     <div className="space-y-1 text-sm">
                       <div className="flex items-center gap-2">
                         <StatusBadge
