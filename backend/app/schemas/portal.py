@@ -1,13 +1,24 @@
-from pydantic import BaseModel, field_validator
-from urllib.parse import urlparse
+from pydantic import BaseModel, field_validator, model_validator
+
+from app.utils.url_validation import validate_url_safe
 
 
 class ScrapeStep(BaseModel):
-    action: str  # fill, click, wait, wait_for, navigate, download_pdf, download_all_pdfs, screenshot
+    action: str  # fill, click, click_text, wait, wait_for, navigate, download_pdf, download_all_pdfs, screenshot, wait_for_email, follow_email_link
     selector: str | None = None
     value: str | None = None
     description: str | None = None
     timeout_ms: int = 30000
+    optional: bool = False  # If True, continue on failure instead of aborting
+
+    @model_validator(mode="after")
+    def validate_navigate_url(self) -> "ScrapeStep":
+        """Validate URLs in navigate actions to prevent SSRF."""
+        if self.action == "navigate" and self.value:
+            # Skip template variables (e.g. {{url}}) — validated at runtime
+            if "{{" not in self.value:
+                validate_url_safe(self.value)
+        return self
 
 
 class PortalCreate(BaseModel):
@@ -21,18 +32,7 @@ class PortalCreate(BaseModel):
     @field_validator("login_url")
     @classmethod
     def validate_url(cls, v: str) -> str:
-        parsed = urlparse(v)
-        if parsed.scheme != "https":
-            raise ValueError("Alleen HTTPS URLs zijn toegestaan.")
-        # Block private IP ranges (SSRF prevention)
-        hostname = parsed.hostname or ""
-        if hostname in ("localhost", "127.0.0.1", "0.0.0.0") or hostname.startswith(
-            ("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
-             "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.",
-             "172.27.", "172.28.", "172.29.", "172.30.", "172.31.", "192.168.")
-        ):
-            raise ValueError("Privé IP-adressen zijn niet toegestaan.")
-        return v
+        return validate_url_safe(v)
 
 
 class PortalUpdate(BaseModel):
@@ -48,17 +48,7 @@ class PortalUpdate(BaseModel):
     def validate_url(cls, v: str | None) -> str | None:
         if v is None:
             return v
-        parsed = urlparse(v)
-        if parsed.scheme != "https":
-            raise ValueError("Alleen HTTPS URLs zijn toegestaan.")
-        hostname = parsed.hostname or ""
-        if hostname in ("localhost", "127.0.0.1", "0.0.0.0") or hostname.startswith(
-            ("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
-             "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.",
-             "172.27.", "172.28.", "172.29.", "172.30.", "172.31.", "192.168.")
-        ):
-            raise ValueError("Privé IP-adressen zijn niet toegestaan.")
-        return v
+        return validate_url_safe(v)
 
 
 class InstructionsUpdate(BaseModel):

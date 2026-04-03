@@ -1,0 +1,58 @@
+# Python
+backend/.venv/
+backend/__pycache__/
+backend/app/__pycache__/
+backend/app/**/__pycache__/
+*.pyc
+*.pyo
+
+# Frontend build output
+frontend/dist/
+frontend/node_modules/
+
+# Data (bevat credentials en persoonlijke data)
+data/
+
+# macOS
+.DS_Store
+*.icns
+
+# Playwright
+.playwright-mcp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Screenshots en debug bestanden
+debug_screenshot.png
+screenshots/
+login-page.png
+ux-review-error-state.png
+
+# Config (bevat pad naar project)
+.easybtw_path
+
+# Pytest
+.pytest_cache/
+backend/.pytest_cache/
+
+# App bundle (lokale build)
+EasyBTW.app/
+
+# Backup bestanden
+*.backup
+
+# Test invoices met persoonlijke data
+test-invoices/
+
+# LinkedIn screenshot
+linkedin-screenshot.png
+
+# Lokale instructie
+EasyBTW_Instructie
+
+# Verification (lokale test)
+VERIFICATION.md

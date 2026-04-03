@@ -1,10 +1,13 @@
+import asyncio
 import logging
 from pathlib import Path
 
 import aiosqlite
 from fastapi import APIRouter, Depends, Request
 
+from app.config import config as app_config
 from app.database import get_db, get_setting
+from app.api.settings import get_excluded_suppliers, get_scan_date_range
 from app.dependencies import require_unlocked
 from app.exceptions import AppError, ScraperError
 from app.schemas.auth import MessageResponse
@@ -42,7 +45,7 @@ async def _get_portal_with_instructions(
         return None
 
     cursor = await db.execute(
-        "SELECT action, selector, value, description, timeout_ms "
+        "SELECT action, selector, value, description, timeout_ms, optional "
         "FROM scrape_instructions WHERE portal_id = ? ORDER BY step_order",
         (portal_id,),
     )
@@ -53,6 +56,7 @@ async def _get_portal_with_instructions(
             value=s["value"],
             description=s["description"],
             timeout_ms=s["timeout_ms"],
+            optional=bool(s["optional"]) if s["optional"] is not None else False,
         )
         for s in await cursor.fetchall()
     ]
@@ -121,9 +125,9 @@ async def create_portal(
     # Insert instructions
     for i, step in enumerate(body.instructions):
         await db.execute(
-            "INSERT INTO scrape_instructions (portal_id, step_order, action, selector, value, description, timeout_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (portal_id, i, step.action, step.selector, step.value, step.description, step.timeout_ms),
+            "INSERT INTO scrape_instructions (portal_id, step_order, action, selector, value, description, timeout_ms, optional) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (portal_id, i, step.action, step.selector, step.value, step.description, step.timeout_ms, int(step.optional)),
         )
 
     await db.commit()
@@ -220,9 +224,9 @@ async def update_instructions(
     # Insert new instructions
     for i, step in enumerate(body.instructions):
         await db.execute(
-            "INSERT INTO scrape_instructions (portal_id, step_order, action, selector, value, description, timeout_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (portal_id, i, step.action, step.selector, step.value, step.description, step.timeout_ms),
+            "INSERT INTO scrape_instructions (portal_id, step_order, action, selector, value, description, timeout_ms, optional) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (portal_id, i, step.action, step.selector, step.value, step.description, step.timeout_ms, int(step.optional)),
         )
 
     await db.execute(
@@ -232,13 +236,179 @@ async def update_instructions(
     return await _get_portal_with_instructions(db, portal_id)
 
 
+async def _run_scrape_background(
+    scraper,
+    instructions: list[dict],
+    credentials: dict[str, str],
+    storage_path: Path,
+    portal_name: str,
+    organize_by: str,
+    portal_id: int,
+    email_config: dict | None,
+    captcha_api_key: str | None,
+    log_id: int,
+) -> None:
+    """Run a portal scrape in the background and update the database when done.
+
+    Uses its own database connection since the request connection is closed
+    after the HTTP response is sent.
+    """
+    # Get scan date range for filtering downloads at the source
+    try:
+        async with aiosqlite.connect(app_config.db_path) as _db:
+            _db.row_factory = aiosqlite.Row
+            scan_date_from, scan_date_to = await get_scan_date_range(_db)
+        logger.info('Portal %s: filtering downloads to %s - %s', portal_name, scan_date_from, scan_date_to)
+    except Exception:
+        scan_date_from, scan_date_to = None, None
+
+    try:
+        result = await asyncio.wait_for(
+            scraper.scrape_portal(
+                instructions=instructions,
+                credentials=credentials,
+                storage_path=storage_path,
+                portal_name=portal_name,
+                organize_by=organize_by,
+                portal_id=portal_id,
+                email_config=email_config,
+                captcha_api_key=captcha_api_key,
+                date_from=scan_date_from,
+                date_to=scan_date_to,
+            ),
+            timeout=300,  # 5 minute max per portal
+        )
+    except asyncio.TimeoutError:
+        result = {
+            "status": "error",
+            "steps_completed": 0,
+            "invoices_found": 0,
+            "error_message": "Scrape duurde te lang (max 5 minuten). Probeer het later opnieuw.",
+            "screenshot_path": None,
+            "invoices": [],
+        }
+    except Exception as e:
+        logger.error("Background scrape error for %s: %s", portal_name, e)
+        result = {
+            "status": "error",
+            "steps_completed": 0,
+            "invoices_found": 0,
+            "error_message": str(e),
+            "screenshot_path": None,
+            "invoices": [],
+        }
+
+    # Update database with own connection
+    try:
+        async with aiosqlite.connect(app_config.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA foreign_keys=ON")
+
+            # Fetch scan period settings to filter portal invoices by date
+            # Get scan period (dynamically computed for last_quarter)
+            scan_date_from, scan_date_to = await get_scan_date_range(db)
+
+            # Save downloaded invoices (skip excluded + out-of-period + duplicates by file_hash)
+            excluded = await get_excluded_suppliers(db)
+            for inv in result.get("invoices", []):
+                if inv["supplier_name"] in excluded:
+                    try:
+                        stored = Path(inv["stored_path"])
+                        if stored.exists():
+                            stored.unlink()
+                    except OSError:
+                        pass
+                    logger.info(
+                        "Excluded supplier skipped for portal %s: %s",
+                        portal_name, inv["supplier_name"],
+                    )
+                    continue
+
+                # Filter by scan period (same as email scanner)
+                invoice_date = inv.get("invoice_date", "")
+                if scan_date_from and invoice_date and invoice_date < scan_date_from:
+                    try:
+                        stored = Path(inv["stored_path"])
+                        if stored.exists():
+                            stored.unlink()
+                    except OSError:
+                        pass
+                    logger.info(
+                        "Out-of-period invoice skipped for portal %s: date=%s < %s",
+                        portal_name, invoice_date, scan_date_from,
+                    )
+                    continue
+                if scan_date_to and invoice_date and invoice_date > scan_date_to:
+                    try:
+                        stored = Path(inv["stored_path"])
+                        if stored.exists():
+                            stored.unlink()
+                    except OSError:
+                        pass
+                    logger.info(
+                        "Out-of-period invoice skipped for portal %s: date=%s > %s",
+                        portal_name, invoice_date, scan_date_to,
+                    )
+                    continue
+
+                file_hash = inv.get("file_hash")
+                if file_hash:
+                    dup_cursor = await db.execute(
+                        "SELECT id FROM invoices WHERE file_hash = ?", (file_hash,)
+                    )
+                    if await dup_cursor.fetchone():
+                        logger.info(
+                            "Duplicate skipped for portal %s: hash=%s",
+                            portal_name, file_hash[:16],
+                        )
+                        continue
+                await db.execute(
+                    "INSERT INTO invoices (source_type, source_id, supplier_name, invoice_date, "
+                    "original_filename, stored_filename, stored_path, file_size_bytes, file_hash, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        inv["source_type"], inv["source_id"], inv["supplier_name"],
+                        inv["invoice_date"], inv.get("original_filename"),
+                        inv["stored_filename"], inv["stored_path"],
+                        inv.get("file_size_bytes"), file_hash, inv["status"],
+                    ),
+                )
+
+            # Update scrape log
+            await db.execute(
+                "UPDATE scrape_logs SET completed_at = datetime('now'), status = ?, "
+                "steps_completed = ?, invoices_found = ?, error_message = ?, screenshot_path = ? "
+                "WHERE id = ?",
+                (
+                    result["status"], result["steps_completed"], result["invoices_found"],
+                    result.get("error_message"), result.get("screenshot_path"), log_id,
+                ),
+            )
+
+            # Update portal status
+            await db.execute(
+                "UPDATE portals SET last_scrape_at = datetime('now'), last_scrape_status = ?, "
+                "updated_at = datetime('now') WHERE id = ?",
+                (result["status"], portal_id),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error("Failed to update database after scrape for %s: %s", portal_name, e)
+
+
 @router.post("/{portal_id}/scrape", response_model=ScrapeStatusResponse)
 async def trigger_scrape(
     portal_id: int,
     request: Request,
     db: aiosqlite.Connection = Depends(get_db),
 ) -> ScrapeStatusResponse:
-    """Manually trigger a scrape for a portal."""
+    """Manually trigger a scrape for a portal.
+
+    The scrape runs in the background — this endpoint returns immediately
+    with status 'running'. Use GET /{portal_id}/scrape/latest to poll
+    for completion.
+    """
     portal = await _get_portal_with_instructions(db, portal_id)
     if not portal:
         raise AppError(404, "Portal not found", "Portal niet gevonden.", "Controleer het ID.")
@@ -287,7 +457,7 @@ async def trigger_scrape(
     )
     if has_email_steps:
         cursor = await db.execute(
-            "SELECT imap_server, imap_port, username_encrypted, password_encrypted "
+            "SELECT imap_server, imap_port, username, password_encrypted "
             "FROM email_configs WHERE is_active = 1 LIMIT 1"
         )
         email_row = await cursor.fetchone()
@@ -295,12 +465,23 @@ async def trigger_scrape(
             email_config = {
                 "imap_server": email_row["imap_server"],
                 "imap_port": email_row["imap_port"],
-                "username": credential_store.decrypt(email_row["username_encrypted"]),
+                "username": email_row["username"],
                 "password": credential_store.decrypt(email_row["password_encrypted"]),
             }
 
-    try:
-        result = await scraper.scrape_portal(
+    # Get captcha API key if configured
+    captcha_api_key_enc = await get_setting(db, "captcha_api_key")
+    captcha_api_key = None
+    if captcha_api_key_enc:
+        try:
+            captcha_api_key = credential_store.decrypt(captcha_api_key_enc)
+        except Exception:
+            pass
+
+    # Launch scrape as background task — returns immediately
+    asyncio.create_task(
+        _run_scrape_background(
+            scraper=scraper,
             instructions=instructions,
             credentials=credentials,
             storage_path=storage_path,
@@ -308,63 +489,46 @@ async def trigger_scrape(
             organize_by=organize_by,
             portal_id=portal_id,
             email_config=email_config,
+            captcha_api_key=captcha_api_key,
+            log_id=log_id,
         )
-    except Exception as e:
-        result = {
-            "status": "error",
-            "steps_completed": 0,
-            "invoices_found": 0,
-            "error_message": str(e),
-            "screenshot_path": None,
-            "invoices": [],
-        }
-
-    # Save downloaded invoices to database
-    for inv in result.get("invoices", []):
-        await db.execute(
-            "INSERT INTO invoices (source_type, source_id, supplier_name, invoice_date, "
-            "original_filename, stored_filename, stored_path, file_size_bytes, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                inv["source_type"], inv["source_id"], inv["supplier_name"],
-                inv["invoice_date"], inv.get("original_filename"),
-                inv["stored_filename"], inv["stored_path"],
-                inv.get("file_size_bytes"), inv["status"],
-            ),
-        )
-
-    # Update scrape log
-    await db.execute(
-        "UPDATE scrape_logs SET completed_at = datetime('now'), status = ?, "
-        "steps_completed = ?, invoices_found = ?, error_message = ?, screenshot_path = ? "
-        "WHERE id = ?",
-        (
-            result["status"], result["steps_completed"], result["invoices_found"],
-            result.get("error_message"), result.get("screenshot_path"), log_id,
-        ),
     )
-
-    # Update portal status
-    await db.execute(
-        "UPDATE portals SET last_scrape_at = datetime('now'), last_scrape_status = ?, "
-        "updated_at = datetime('now') WHERE id = ?",
-        (result["status"], portal_id),
-    )
-    await db.commit()
-
-    if result["status"] == "error":
-        raise ScraperError(
-            detail=result.get("error_message", "Unknown error"),
-            user_message=f"Scrape mislukt bij stap {result['steps_completed']}: {result.get('error_message', '')}",
-            user_action="Controleer de portal-instellingen en scrape-instructies.",
-        )
 
     return ScrapeStatusResponse(
         portal_id=portal_id,
-        status=result["status"],
-        steps_completed=result["steps_completed"],
+        status="running",
+        steps_completed=0,
         total_steps=len(portal.instructions),
-        invoices_found=result["invoices_found"],
+        invoices_found=0,
+    )
+
+
+@router.get("/{portal_id}/scrape/latest", response_model=ScrapeLogResponse)
+async def get_latest_scrape(
+    portal_id: int,
+    db: aiosqlite.Connection = Depends(get_db),
+) -> ScrapeLogResponse:
+    """Get the latest scrape log for a portal. Used for polling scrape status."""
+    cursor = await db.execute(
+        "SELECT id, portal_id, started_at, completed_at, status, steps_completed, "
+        "total_steps, invoices_found, error_message "
+        "FROM scrape_logs WHERE portal_id = ? ORDER BY id DESC LIMIT 1",
+        (portal_id,),
+    )
+    row = await cursor.fetchone()
+    if not row:
+        raise AppError(404, "No scrape logs", "Geen scrape logs gevonden.", "Start eerst een scan.")
+
+    return ScrapeLogResponse(
+        id=row["id"],
+        portal_id=row["portal_id"],
+        started_at=row["started_at"],
+        completed_at=row["completed_at"],
+        status=row["status"],
+        steps_completed=row["steps_completed"],
+        total_steps=row["total_steps"],
+        invoices_found=row["invoices_found"],
+        error_message=row["error_message"],
     )
 
 
