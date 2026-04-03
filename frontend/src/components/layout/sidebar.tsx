@@ -8,6 +8,7 @@ import {
   Globe,
   Landmark,
   Shield,
+  BookOpen,
   Settings,
   ChevronLeft,
   ChevronRight,
@@ -20,6 +21,7 @@ const navItems = [
   { to: '/email', icon: Mail, label: 'Email' },
   { to: '/portals', icon: Globe, label: 'Portalen' },
   { to: '/fixed-costs', icon: Landmark, label: 'Vaste lasten' },
+  { to: '/yuki', icon: BookOpen, label: 'Yuki' },
   { to: '/captcha', icon: Shield, label: 'Captcha' },
   { to: '/settings', icon: Settings, label: 'Instellingen' },
 ]

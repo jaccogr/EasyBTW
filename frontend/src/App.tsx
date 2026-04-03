@@ -13,6 +13,7 @@ import PortalWizardPage from '@/pages/portal-wizard'
 import InvoiceBrowserPage from '@/pages/invoice-browser'
 import FixedCostsPage from '@/pages/fixed-costs'
 import CaptchaServicesPage from '@/pages/captcha-services'
+import YukiPage from '@/pages/yuki'
 import SettingsPage from '@/pages/settings'
 
 function AuthGuard({ children }: { children: React.ReactNode }) {
@@ -64,6 +65,7 @@ function App() {
             <Route path="portals/new" element={<PortalWizardPage />} />
             <Route path="portals/:id/edit" element={<PortalWizardPage />} />
             <Route path="fixed-costs" element={<FixedCostsPage />} />
+            <Route path="yuki" element={<YukiPage />} />
             <Route path="captcha" element={<CaptchaServicesPage />} />
             <Route path="invoices" element={<InvoiceBrowserPage />} />
             <Route path="settings" element={<SettingsPage />} />

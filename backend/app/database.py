@@ -8,7 +8,7 @@ from app.config import config
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 -- Applicatie-instellingen
@@ -199,6 +199,19 @@ async def init_db() -> None:
                         )
                     except Exception as e:
                         logger.warning("Could not hash invoice %d: %s", r[0], e)
+
+        if current_version < 4:
+            # v4: add Yuki integration columns to invoices
+            col_cursor = await db.execute("PRAGMA table_info(invoices)")
+            columns = [r[1] for r in await col_cursor.fetchall()]
+            if "yuki_doc_id" not in columns:
+                await db.execute(
+                    "ALTER TABLE invoices ADD COLUMN yuki_doc_id TEXT"
+                )
+            if "yuki_uploaded_at" not in columns:
+                await db.execute(
+                    "ALTER TABLE invoices ADD COLUMN yuki_uploaded_at TEXT"
+                )
 
         # Set/update schema version
         await db.execute(
